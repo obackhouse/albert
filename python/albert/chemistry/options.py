@@ -92,6 +92,7 @@ def _s(*keys: str) -> list[Permutation]:
 
 HERMITIAN_SYMMETRY = _s("+ij", "+ji")
 ERI_SYMMETRY = _s("+ijkl", "jilk", "klij", "lkji")
+CDERI_SYMMETRY = _s("+xij", "+xji")
 T2_SYMMETRY = _s("+ijab", "+jiba")
 T3_SYMMETRY = _s("+ijkabc", "+kjicba")
 
@@ -106,6 +107,7 @@ SUPPORTED_TENSOR_SYMBOLS = {
     "f": TensorSymbol("f", "Fock matrix", 2, symmetries=HERMITIAN_SYMMETRY),
     "v": TensorSymbol("v", "Two-electron integrals", 4, symmetries=ERI_SYMMETRY),
     "v_a": TensorSymbol("v_a", "Antisymmetrized two-electron integrals", 4, symmetries=ERI_ANTISYMMETRY),
+    "v_df": TensorSymbol("v_df", "Cholesky decomposed two-electron integrals", 3, symmetries=CDERI_SYMMETRY),
     # Coupled cluster amplitudes:
     "t1": TensorSymbol("t1", "Single excitation amplitudes", 2),
     "t2": TensorSymbol("t2", "Double excitation amplitudes", 4, symmetries=T2_SYMMETRY),

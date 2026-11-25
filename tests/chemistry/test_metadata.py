@@ -20,6 +20,7 @@ def test_chemistry_metadata_includes_default_tensor_symmetries() -> None:
         "f",
         "v",
         "v_a",
+        "v_df",
         "t2",
         "t3",
         "t2_a",

@@ -193,6 +193,42 @@ def _ghf_term_to_uhf(
     return terms
 
 
+def _r2ip_tensor_to_rhf(node: Tensor, indices: list[str], spins: tuple[str | None, ...]) -> Node | None:
+    """Map a UHF IP 2h1p vector block to its restricted spatial form."""
+    alpha = OrbitalType.ALPHA.subscript
+    beta = OrbitalType.BETA.subscript
+    spin_patterns = {(alpha, alpha, alpha), (alpha, beta, beta), (beta, alpha, beta)}
+    flipped_spins = tuple(beta if spin == alpha else alpha for spin in spins)
+    if spins not in spin_patterns and flipped_spins in spin_patterns:
+        spins = flipped_spins
+
+    if spins == (alpha, alpha, alpha):
+        return Add([Tensor(node.symbol, [indices[1], indices[0], indices[2]]), -Tensor(node.symbol, indices)])
+    if spins == (alpha, beta, beta):
+        return -Tensor(node.symbol, indices)
+    if spins == (beta, alpha, beta):
+        return Tensor(node.symbol, [indices[1], indices[0], indices[2]])
+    return None
+
+
+def _r2ea_tensor_to_rhf(node: Tensor, indices: list[str], spins: tuple[str | None, ...]) -> Node | None:
+    """Map a UHF EA 2p1h vector block to its restricted spatial form."""
+    alpha = OrbitalType.ALPHA.subscript
+    beta = OrbitalType.BETA.subscript
+    spin_patterns = {(alpha, alpha, alpha), (beta, alpha, beta), (beta, beta, alpha)}
+    flipped_spins = tuple(beta if spin == alpha else alpha for spin in spins)
+    if spins not in spin_patterns and flipped_spins in spin_patterns:
+        spins = flipped_spins
+
+    if spins == (alpha, alpha, alpha):
+        return Add([Tensor(node.symbol, indices), -Tensor(node.symbol, [indices[0], indices[2], indices[1]])])
+    if spins == (beta, alpha, beta):
+        return Tensor(node.symbol, indices)
+    if spins == (beta, beta, alpha):
+        return -Tensor(node.symbol, [indices[0], indices[2], indices[1]])
+    return None
+
+
 def _uhf_tensor_to_rhf(  # noqa: PLR0911, PLR0912
     node: Node, transform_like: Mapping[str, str] | None = None
 ) -> Node:
@@ -217,6 +253,11 @@ def _uhf_tensor_to_rhf(  # noqa: PLR0911, PLR0912
         if len(set(spins)) != 1:
             return Scalar(0.0)
         return Tensor(node.symbol, indices)
+
+    if symbol == "r2ip" and (ip_tensor := _r2ip_tensor_to_rhf(node, indices, spins)) is not None:
+        return ip_tensor
+    if symbol == "r2ea" and (ea_tensor := _r2ea_tensor_to_rhf(node, indices, spins)) is not None:
+        return ea_tensor
 
     if (groups := _eom_excitation_groups(symbol, node.rank)) is not None:
         holes, particles = groups

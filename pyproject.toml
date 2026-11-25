@@ -47,6 +47,7 @@ select = [
     "TID",  # flake8-tidy-imports
 ]
 ignore = [
+    "E741",  # ambiguous-variable-name
     "D105",  # missing-docstring-in-magic-method
     "D107",  # missing-docstring-in-init
     "PLR2004",  # magic-value-comparison

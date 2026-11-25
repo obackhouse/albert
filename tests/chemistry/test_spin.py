@@ -271,12 +271,65 @@ def test_uhf_to_rhf_spin_adapts_eom_ip_and_ee_vectors(spin_metadata: Metadata) -
 
     spatial_i, spatial_j = spin_metadata.indices["o"][:2]
     spatial_a, spatial_b = spin_metadata.indices["v"][:2]
-    assert ip_result[0].rhs == 2 * TensorFactory("r2ip")[spatial_i, spatial_j, spatial_a]
+    expected_ip = (
+        TensorFactory("r2ip")[spatial_j, spatial_i, spatial_a] - TensorFactory("r2ip")[spatial_i, spatial_j, spatial_a]
+    )
+    assert ip_result[0].rhs == expected_ip
     expected_ee = (
         TensorFactory("r2ee")[spatial_i, spatial_j, spatial_a, spatial_b]
         - TensorFactory("r2ee")[spatial_i, spatial_j, spatial_b, spatial_a]
     )
     assert _terms(ee_result[0].rhs) == _terms(expected_ee)
+
+
+@pytest.mark.parametrize("pattern", ["aaa", "abb", "bab", "bbb", "baa", "aba"])
+def test_r2ip_spin_blocks_map_to_restricted_vector(spin_metadata: Metadata, pattern: str) -> None:
+    occupied = {
+        "a": spin_metadata.indices["o_α"][:2],
+        "b": spin_metadata.indices["o_β"][:2],
+    }
+    virtual = {"a": spin_metadata.indices["v_α"][0], "b": spin_metadata.indices["v_β"][0]}
+    indices = [occupied[spin][position] for position, spin in enumerate(pattern[:2])]
+    indices.append(virtual[pattern[2]])
+    vector = TensorFactory("r2ip")
+    spatial_i, spatial_j = spin_metadata.indices["o"][:2]
+    spatial_a = spin_metadata.indices["v"][0]
+    expected = {
+        "aaa": vector[spatial_j, spatial_i, spatial_a] - vector[spatial_i, spatial_j, spatial_a],
+        "abb": -vector[spatial_i, spatial_j, spatial_a],
+        "bab": vector[spatial_j, spatial_i, spatial_a],
+        "bbb": vector[spatial_j, spatial_i, spatial_a] - vector[spatial_i, spatial_j, spatial_a],
+        "baa": -vector[spatial_i, spatial_j, spatial_a],
+        "aba": vector[spatial_j, spatial_i, spatial_a],
+    }[pattern]
+
+    assert _terms(_uhf_tensor_to_rhf(vector[indices])) == _terms(expected)
+
+
+@pytest.mark.parametrize("pattern", ["aaa", "aab", "aba", "bab", "bba", "bbb"])
+def test_r2ea_spin_blocks_map_to_restricted_vector(spin_metadata: Metadata, pattern: str) -> None:
+    occupied = {
+        "a": spin_metadata.indices["o_α"][0],
+        "b": spin_metadata.indices["o_β"][0],
+    }
+    virtual = {
+        "a": spin_metadata.indices["v_α"][:2],
+        "b": spin_metadata.indices["v_β"][:2],
+    }
+    indices = [occupied[pattern[0]], virtual[pattern[1]][0], virtual[pattern[2]][1]]
+    vector = TensorFactory("r2ea")
+    spatial_i = spin_metadata.indices["o"][0]
+    spatial_a, spatial_b = spin_metadata.indices["v"][:2]
+    expected = {
+        "aaa": vector[spatial_i, spatial_a, spatial_b] - vector[spatial_i, spatial_b, spatial_a],
+        "aab": -vector[spatial_i, spatial_b, spatial_a],
+        "aba": vector[spatial_i, spatial_a, spatial_b],
+        "bab": vector[spatial_i, spatial_a, spatial_b],
+        "bba": -vector[spatial_i, spatial_b, spatial_a],
+        "bbb": vector[spatial_i, spatial_a, spatial_b] - vector[spatial_i, spatial_b, spatial_a],
+    }[pattern]
+
+    assert _terms(_uhf_tensor_to_rhf(vector[indices])) == _terms(expected)
 
 
 def test_projected_eom_lhs_uses_the_same_spin_adaptation_as_rhs(spin_metadata: Metadata) -> None:
@@ -296,7 +349,7 @@ def test_projected_eom_lhs_uses_the_same_spin_adaptation_as_rhs(spin_metadata: M
     spatial_i = spin_metadata.indices["o"][0]
     spatial_j = spin_metadata.indices["o"][1]
     spatial_a = spin_metadata.indices["v"][0]
-    expected = Tensor("r2", [spatial_j, spatial_i, spatial_a])
+    expected = Tensor("r2", [spatial_i, spatial_j, spatial_a])
     assert len(result) == 1
     assert result[0].lhs == expected
     assert result[0].rhs == expected
@@ -424,7 +477,7 @@ def test_spin_integration_expands_antisymmetrized_eris_first(spin_metadata: Meta
 def test_spin_integrates_ccd_doubles_residual_fragment(spin_metadata: Metadata) -> None:
     occupied = spin_metadata.indices["o_γ"][:4]
     virtual = spin_metadata.indices["v_γ"][:4]
-    i, j, k, ell = occupied
+    i, j, k, l = occupied
     a, b, c, d = virtual
     t2 = TensorFactory("t2")
     v_a = TensorFactory("v_a")
@@ -433,7 +486,7 @@ def test_spin_integrates_ccd_doubles_residual_fragment(spin_metadata: Metadata) 
         Add(
             [
                 v_a[a, b, i, j],
-                0.5 * Mul([v_a[k, ell, i, j], t2[a, b, k, ell]]),
+                0.5 * Mul([v_a[k, l, i, j], t2[a, b, k, l]]),
                 0.5 * Mul([v_a[a, b, d, c], t2[d, c, i, j]]),
             ]
         ),

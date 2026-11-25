@@ -5,4 +5,4 @@ from albert.chemistry.metadata import Metadata, get_default_indices, get_default
 from albert.chemistry.decode import PdaggerqDecoder
 from albert.chemistry.options import OrbitalType, ReferenceType, TensorSymbol
 from albert.chemistry.spin import spin_integrate
-from albert.chemistry.transform import expand_antisymmetrized_eris
+from albert.chemistry.transform import density_fit, expand_antisymmetrized_eris
