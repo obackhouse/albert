@@ -440,6 +440,34 @@ double index_product(const std::vector<std::string>& indices,
     return result;
 }
 
+bool respects_scaling_caps(const std::vector<std::string>& external_indices,
+                           const std::vector<std::string>& internal_indices,
+                           const IndexSpaces& spaces,
+                           const ScalingCaps& caps) {
+    std::unordered_set<std::string> indices(external_indices.begin(), external_indices.end());
+    indices.insert(internal_indices.begin(), internal_indices.end());
+
+    for (const auto& [cap_spaces, maximum] : caps) {
+        std::size_t count = 0;
+        for (const auto& index : indices) {
+            const auto owner = std::find_if(
+                spaces.begin(), spaces.end(), [&](const auto& item) {
+                    return std::find(item.second.begin(), item.second.end(), index) != item.second.end();
+                });
+            if (owner == spaces.end()) {
+                throw std::invalid_argument("index " + index + " does not belong to a space");
+            }
+            if (std::find(cap_spaces.begin(), cap_spaces.end(), owner->first) != cap_spaces.end()) {
+                ++count;
+            }
+        }
+        if (count > maximum) {
+            return false;
+        }
+    }
+    return true;
+}
+
 double gross_saving(const ConstrictableBiclique& cb, const IndexSpaces& spaces,
                     const SpaceSizes& sizes) {
     const double l = static_cast<double>(cb.left.vertices.size());
@@ -453,6 +481,7 @@ double gross_saving(const ConstrictableBiclique& cb, const IndexSpaces& spaces,
 std::vector<ScoredBiclique> select_bicliques(const std::vector<GraphRecord>& graphs,
                                               const IndexSpaces& spaces,
                                               const SpaceSizes& sizes,
+                                              const ScalingLimits& scaling_limits,
                                               const CostFactors& cost_factors,
                                               const CostModel& cost_model,
                                               std::size_t maximum) {
@@ -485,6 +514,12 @@ std::vector<ScoredBiclique> select_bicliques(const std::vector<GraphRecord>& gra
         auto& scored = graph_results[index];
         for (auto cb : find_constrictable_bicliques(record.graph, record.partition)) {
             if (cb.left.vertices.empty() || cb.right.vertices.empty()) {
+                continue;
+            }
+            if (!respects_scaling_caps(cb.left.external_indices, cb.internal_indices,
+                                       spaces, scaling_limits.memory) ||
+                !respects_scaling_caps(cb.right.external_indices, cb.internal_indices,
+                                       spaces, scaling_limits.memory)) {
                 continue;
             }
             double excess = 0.0;
@@ -561,8 +596,15 @@ std::string next_available_name(const std::string& format,
 
 NodePtr materialize_pairwise_products(
     const NodePtr& node, bool is_root, std::vector<Expression>& generated,
-    std::unordered_set<std::string>& reserved, const std::string& format) {
+    std::unordered_set<std::string>& reserved, const std::string& format,
+    const IndexSpaces& spaces, const SpaceSizes& sizes,
+    const ScalingCaps& time_limits, const ScalingCaps& memory_limits) {
     const auto make_intermediate = [&](NodePtr rhs) {
+        if (!respects_scaling_caps(rhs->external_indices(), {}, spaces,
+                                   memory_limits)) {
+            throw std::invalid_argument(
+                "pairwise CSE materialization exceeds the configured memory scaling limits");
+        }
         const auto name = next_available_name(format, reserved);
         reserved.insert(name);
         auto lhs = std::make_shared<Tensor>(name, rhs->external_indices());
@@ -575,7 +617,8 @@ NodePtr materialize_pairwise_products(
         summands.reserve(add->children().size());
         for (const auto& child : add->children()) {
             summands.push_back(materialize_pairwise_products(
-                child, true, generated, reserved, format));
+                child, true, generated, reserved, format, spaces, sizes,
+                time_limits, memory_limits));
         }
         NodePtr sum = summands.size() == 1
             ? summands.front()
@@ -587,39 +630,130 @@ NodePtr materialize_pairwise_products(
         factors.reserve(mul->children().size());
         for (const auto& child : mul->children()) {
             factors.push_back(materialize_pairwise_products(
-                child, false, generated, reserved, format));
+                child, false, generated, reserved, format, spaces, sizes,
+                time_limits, memory_limits));
         }
 
         Children scalars;
         Children operands;
-        for (auto& factor : factors) {
+        const auto add_operand = [&](const auto& self, NodePtr factor) -> void {
             if (factor->kind() == NodeKind::Scalar) {
                 scalars.push_back(std::move(factor));
-            } else {
-                operands.push_back(std::move(factor));
+                return;
             }
+            if (factor->kind() == NodeKind::Mul &&
+                !respects_scaling_caps(factor->external_indices(), {}, spaces,
+                                       memory_limits)) {
+                for (const auto& child : factor->children()) {
+                    self(self, child);
+                }
+                return;
+            }
+            operands.push_back(std::move(factor));
+        };
+        for (auto& factor : factors) {
+            add_operand(add_operand, std::move(factor));
         }
         if (operands.size() <= 2) {
             const auto operand_count = operands.size();
             factors = std::move(operands);
             factors.insert(factors.end(), scalars.begin(), scalars.end());
             NodePtr product = std::make_shared<Mul>(std::move(factors));
-            return is_root || operand_count == 0
-                ? product
-                : make_intermediate(std::move(product));
+            if (is_root || operand_count == 0) {
+                return product;
+            }
+            if (!respects_scaling_caps(product->external_indices(), {}, spaces,
+                                       memory_limits)) {
+                return product;
+            }
+            return make_intermediate(std::move(product));
         }
 
-        NodePtr current = operands.front();
-        for (std::size_t i = 1; i < operands.size(); ++i) {
-            Children pair{current, operands[i]};
-            const bool final_root = is_root && i + 1 == operands.size();
-            if (final_root) {
-                pair.insert(pair.end(), scalars.begin(), scalars.end());
-                return std::make_shared<Mul>(std::move(pair));
+        if (memory_limits.empty()) {
+            NodePtr current = operands.front();
+            for (std::size_t i = 1; i < operands.size(); ++i) {
+                Children pair{current, operands[i]};
+                const bool final_root = is_root && i + 1 == operands.size();
+                if (final_root) {
+                    pair.insert(pair.end(), scalars.begin(), scalars.end());
+                    return std::make_shared<Mul>(std::move(pair));
+                }
+                current = make_intermediate(std::make_shared<Mul>(std::move(pair)));
             }
-            current = make_intermediate(std::make_shared<Mul>(std::move(pair)));
+            return current;
         }
-        return current;
+
+        while (operands.size() > 2) {
+            std::size_t selected_left = operands.size();
+            std::size_t selected_right = operands.size();
+            std::tuple<bool, double, std::size_t, std::size_t> best_score{
+                true, std::numeric_limits<double>::infinity(), operands.size(), operands.size()};
+            for (std::size_t i = 0; i < operands.size(); ++i) {
+                const auto left_indices = operands[i]->external_indices();
+                const std::unordered_set<std::string> left_set(left_indices.begin(),
+                                                               left_indices.end());
+                for (std::size_t j = i + 1; j < operands.size(); ++j) {
+                    Children pair{operands[i], operands[j]};
+                    auto product = std::make_shared<Mul>(std::move(pair));
+                    const auto output_indices = product->external_indices();
+                    if (!respects_scaling_caps(output_indices, {}, spaces,
+                                               memory_limits)) {
+                        continue;
+                    }
+                    const auto right_indices = operands[j]->external_indices();
+                    const bool contracts = std::any_of(
+                        right_indices.begin(), right_indices.end(),
+                        [&](const auto& index) {
+                            return left_set.find(index) != left_set.end();
+                        });
+                    auto operation_indices = left_indices;
+                    operation_indices.insert(operation_indices.end(),
+                                             right_indices.begin(), right_indices.end());
+                    if (!respects_scaling_caps(operation_indices, {}, spaces,
+                                               time_limits)) {
+                        continue;
+                    }
+                    const auto score = std::make_tuple(
+                        !contracts, index_product(output_indices, spaces, sizes), i, j);
+                    if (score < best_score) {
+                        best_score = score;
+                        selected_left = i;
+                        selected_right = j;
+                    }
+                }
+            }
+            if (selected_left == operands.size()) {
+                throw std::invalid_argument(
+                    "no pairwise contraction satisfies the configured memory scaling limits");
+            }
+            Children pair{operands[selected_left], operands[selected_right]};
+            NodePtr current = make_intermediate(std::make_shared<Mul>(std::move(pair)));
+            operands.erase(operands.begin() + static_cast<std::ptrdiff_t>(selected_right));
+            operands.erase(operands.begin() + static_cast<std::ptrdiff_t>(selected_left));
+            operands.push_back(std::move(current));
+        }
+        Children final_factors{operands[0], operands[1]};
+        auto operation_indices = operands[0]->external_indices();
+        const auto right_indices = operands[1]->external_indices();
+        operation_indices.insert(operation_indices.end(), right_indices.begin(),
+                                 right_indices.end());
+        if (!respects_scaling_caps(operation_indices, {}, spaces, time_limits)) {
+            if (!is_root) {
+                return std::make_shared<Mul>(std::move(final_factors));
+            }
+            throw std::invalid_argument(
+                "no pairwise contraction satisfies the configured time scaling limits");
+        }
+        final_factors.insert(final_factors.end(), scalars.begin(), scalars.end());
+        NodePtr product = std::make_shared<Mul>(std::move(final_factors));
+        if (!is_root) {
+            if (!respects_scaling_caps(product->external_indices(), {}, spaces,
+                                       memory_limits)) {
+                return product;
+            }
+            return make_intermediate(std::move(product));
+        }
+        return product;
     }
     return node;
 }
@@ -817,6 +951,149 @@ void deduplicate_intermediates(
     expressions = std::move(unique);
 }
 
+std::vector<Expression> reuse_additive_contributions(
+    const std::vector<Expression>& expressions,
+    const std::unordered_set<std::string>& intermediate_symbols,
+    const CanonicalizationMetadata& canonicalization) {
+    struct ReusableContribution {
+        const Expression* expression;
+        CanonicalizedNode canonical;
+    };
+
+    std::unordered_set<std::string> defined_symbols;
+    for (const auto& expression : expressions) {
+        defined_symbols.insert(expression.lhs()->symbol());
+    }
+
+    std::unordered_map<std::string, std::unordered_set<std::string>> dependencies;
+    for (const auto& expression : expressions) {
+        for (const auto& tensor : tensors_in(expression.rhs())) {
+            if (defined_symbols.find(tensor->symbol()) != defined_symbols.end()) {
+                dependencies[expression.lhs()->symbol()].insert(tensor->symbol());
+            }
+        }
+    }
+    const auto depends_on = [&](const std::string& source, const std::string& target) {
+        std::vector<std::string> pending{source};
+        std::unordered_set<std::string> visited;
+        while (!pending.empty()) {
+            const auto current = std::move(pending.back());
+            pending.pop_back();
+            if (!visited.insert(current).second) {
+                continue;
+            }
+            const auto found = dependencies.find(current);
+            if (found == dependencies.end()) {
+                continue;
+            }
+            if (found->second.find(target) != found->second.end()) {
+                return true;
+            }
+            pending.insert(pending.end(), found->second.begin(), found->second.end());
+        }
+        return false;
+    };
+
+    std::unordered_map<std::size_t, std::vector<ReusableContribution>> single_term_definitions;
+    for (const auto& expression : expressions) {
+        if (intermediate_symbols.find(expression.lhs()->symbol()) ==
+                intermediate_symbols.end() ||
+            expression.rhs()->kind() == NodeKind::Add ||
+            tensors_in(expression.rhs()).size() < 2) {
+            continue;
+        }
+        auto canonical = canonicalize_with_mapping(expression.rhs(), canonicalization);
+        single_term_definitions[canonical.node->structural_hash()].push_back(
+            {&expression, std::move(canonical)});
+    }
+
+    std::vector<Expression> result;
+    result.reserve(expressions.size());
+    for (const auto& expression : expressions) {
+        const auto* add = dynamic_cast<const Add*>(expression.rhs().get());
+        if (add == nullptr ||
+            intermediate_symbols.find(expression.lhs()->symbol()) ==
+                intermediate_symbols.end()) {
+            result.push_back(expression);
+            continue;
+        }
+
+        Children summands;
+        summands.reserve(add->children().size());
+        bool changed = false;
+        for (const auto& summand : add->children()) {
+            auto canonical = canonicalize_with_mapping(summand, canonicalization);
+            const auto found = single_term_definitions.find(canonical.node->structural_hash());
+            const ReusableContribution* reusable = nullptr;
+            if (found != single_term_definitions.end()) {
+                for (const auto& candidate : found->second) {
+                    if (candidate.expression->lhs()->symbol() != expression.lhs()->symbol() &&
+                        candidate.canonical.node->structurally_equal(*canonical.node) &&
+                        !depends_on(candidate.expression->lhs()->symbol(),
+                                    expression.lhs()->symbol())) {
+                        reusable = &candidate;
+                        break;
+                    }
+                }
+            }
+            if (reusable == nullptr) {
+                summands.push_back(summand);
+                continue;
+            }
+
+            std::unordered_map<std::string, std::string> target_indices;
+            for (const auto& [index, canonical_index] : canonical.external_index_mapping) {
+                target_indices.emplace(canonical_index, index);
+            }
+            std::vector<std::string> reused_indices;
+            reused_indices.reserve(reusable->expression->lhs()->indices().size());
+            bool compatible_axes = true;
+            for (const auto& index : reusable->expression->lhs()->indices()) {
+                const auto source_index = reusable->canonical.external_index_mapping.find(index);
+                if (source_index == reusable->canonical.external_index_mapping.end()) {
+                    compatible_axes = false;
+                    break;
+                }
+                const auto target_index = target_indices.find(source_index->second);
+                if (target_index == target_indices.end()) {
+                    compatible_axes = false;
+                    break;
+                }
+                reused_indices.push_back(target_index->second);
+            }
+            if (!compatible_axes) {
+                summands.push_back(summand);
+                continue;
+            }
+
+            auto replacement = std::make_shared<Tensor>(
+                reusable->expression->lhs()->symbol(), std::move(reused_indices));
+            const double source_coefficient =
+                scalar_coefficient(reusable->canonical.node);
+            if (source_coefficient == 0.0) {
+                summands.push_back(summand);
+                continue;
+            }
+            const double ratio = scalar_coefficient(canonical.node) /
+                                 source_coefficient;
+            if (ratio != 1.0) {
+                replacement = std::make_shared<Tensor>(
+                    reusable->expression->lhs()->symbol(),
+                    replacement->indices());
+                summands.push_back(std::make_shared<Mul>(
+                    Children{std::make_shared<Scalar>(ratio), std::move(replacement)}));
+            } else {
+                summands.push_back(std::move(replacement));
+            }
+            changed = true;
+        }
+        result.emplace_back(
+            expression.lhs(),
+            changed ? std::make_shared<Add>(std::move(summands)) : expression.rhs());
+    }
+    return result;
+}
+
 void cleanup_intermediates(std::vector<Expression>& intermediates,
                            std::vector<Expression>& expressions,
                            const std::string& format) {
@@ -942,7 +1219,8 @@ std::vector<Expression> common_subexpression_elimination_impl(
         const double baseline_cost = total_cost(baseline, spaces, sizes,
                                                 cost_factors, options.cost_model);
         const auto graphs = build_graphs(all, spaces, sizes, options, path_cache);
-        auto candidates = select_bicliques(graphs, spaces, sizes, cost_factors,
+        auto candidates = select_bicliques(graphs, spaces, sizes,
+                                           options.scaling_limits, cost_factors,
                                            options.cost_model, options.max_bicliques);
         if (candidates.empty()) {
             break;
@@ -1132,18 +1410,27 @@ std::vector<Expression> common_subexpression_elimination_impl(
     if (parenthesize_result) {
         ParenthesizationCache path_cache;
         std::vector<Expression> pairwise_intermediates;
-        const auto fragment = [&](std::vector<Expression>& values) {
+        const auto fragment = [&](std::vector<Expression>& values,
+                                  bool check_lhs_memory) {
             for (auto& expression : values) {
+                if (check_lhs_memory &&
+                    !respects_scaling_caps(expression.lhs()->indices(), {},
+                                           spaces, options.scaling_limits.memory)) {
+                    throw std::invalid_argument(
+                        "CSE selected an intermediate that exceeds the configured memory scaling limits");
+                }
                 auto rhs = parenthesize_products(expression.rhs(), spaces, sizes,
                                                  cost_factors, options, path_cache);
                 rhs = materialize_pairwise_products(
                     rhs, true, pairwise_intermediates, reserved_symbols,
-                    options.intermediate_format);
+                    options.intermediate_format, spaces, sizes,
+                    options.scaling_limits.time,
+                    options.scaling_limits.memory);
                 expression = Expression(expression.lhs(), std::move(rhs));
             }
         };
-        fragment(intermediates);
-        fragment(expressions);
+        fragment(intermediates, true);
+        fragment(expressions, false);
         intermediates.insert(intermediates.end(), pairwise_intermediates.begin(),
                              pairwise_intermediates.end());
     }
@@ -1157,6 +1444,12 @@ std::vector<Expression> common_subexpression_elimination_impl(
     result = topological_sort(std::move(result));
     deduplicate_intermediates(result, intermediate_symbols, canonicalization);
     result = topological_sort(std::move(result));
+    auto reused = reuse_additive_contributions(result, intermediate_symbols,
+                                               canonicalization);
+    if (total_cost(reused, spaces, sizes, cost_factors, options.cost_model) <
+        total_cost(result, spaces, sizes, cost_factors, options.cost_model)) {
+        result = topological_sort(std::move(reused));
+    }
     return result;
 }
 
@@ -1186,10 +1479,6 @@ std::vector<Expression> common_subexpression_elimination(
     auto result = common_subexpression_elimination_impl(
         expressions, spaces, sizes, cost_factors,
         canonicalization, resolved_options, true);
-    if (!resolved_options.scaling_limits.time.empty() ||
-        !resolved_options.scaling_limits.memory.empty()) {
-        return result;
-    }
     bool changed = false;
     auto normalized = canonicalized_inputs(expressions, canonicalization, changed);
     if (!changed) {
@@ -1202,7 +1491,7 @@ std::vector<Expression> common_subexpression_elimination(
                                         resolved_options.cost_model);
     const auto normalized_cost = total_cost(normalized_result, spaces, sizes, cost_factors,
                                             resolved_options.cost_model);
-    return normalized_cost < result_cost ? normalized_result : result;
+    return normalized_cost <= result_cost ? normalized_result : result;
 }
 
 }  // namespace albert
