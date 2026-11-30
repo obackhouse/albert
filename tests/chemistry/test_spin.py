@@ -275,11 +275,36 @@ def test_uhf_to_rhf_spin_adapts_eom_ip_and_ee_vectors(spin_metadata: Metadata) -
         TensorFactory("r2ip")[spatial_j, spatial_i, spatial_a] - TensorFactory("r2ip")[spatial_i, spatial_j, spatial_a]
     )
     assert ip_result[0].rhs == expected_ip
-    expected_ee = (
-        TensorFactory("r2ee")[spatial_i, spatial_j, spatial_a, spatial_b]
-        - TensorFactory("r2ee")[spatial_i, spatial_j, spatial_b, spatial_a]
-    )
+    expected_ee = Tensor("r2ee_aaaa", (spatial_i, spatial_j, spatial_a, spatial_b))
     assert _terms(ee_result[0].rhs) == _terms(expected_ee)
+
+
+@pytest.mark.parametrize(
+    ("symbol", "pattern"),
+    [("r1ee", "aa"), ("r2ee", "abab"), ("r1ee", "ab"), ("r2ee", "aaab"), ("r2ee", "bbbb")],
+)
+def test_ghf_to_rhf_projects_spin_adapted_eom_ee_blocks(spin_metadata: Metadata, symbol: str, pattern: str) -> None:
+    occupied = spin_metadata.indices["o_γ"][: len(pattern) // 2]
+    virtual = spin_metadata.indices["v_γ"][: len(pattern) - len(occupied)]
+    indices = [*occupied, *virtual]
+    labels = ["i", "j", "a", "b"][: len(pattern)]
+    vector = TensorFactory(symbol)[tuple(indices)]
+
+    result = spin_integrate(
+        Expression(vector, vector),
+        ReferenceType.GHF,
+        ReferenceType.RHF,
+        index_spins=dict(zip(labels, pattern, strict=True)),
+    )
+
+    spatial_indices = [
+        *spin_metadata.indices["o"][: len(occupied)],
+        *spin_metadata.indices["v"][: len(virtual)],
+    ]
+    assert len(result) == 1
+    expected_symbol = f"{symbol}_{pattern}" if symbol == "r2ee" else symbol
+    assert result[0].lhs == Tensor(expected_symbol, spatial_indices)
+    assert result[0].rhs.external_indices == spatial_indices
 
 
 @pytest.mark.parametrize("pattern", ["aaa", "abb", "bab", "bbb", "baa", "aba"])

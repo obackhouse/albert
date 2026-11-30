@@ -95,23 +95,27 @@ def _spin_patterns(  # noqa: PLR0912
     elif (groups := _eom_excitation_groups(symbol, rank)) is not None:
         holes, particles = groups
         spins = (OrbitalType.ALPHA.subscript, OrbitalType.BETA.subscript)
-        hole_patterns = tuple(itertools.product(spins, repeat=holes))
-        particle_patterns = tuple(itertools.product(spins, repeat=particles))
-        if holes == particles and not target_rhf:
-            yield from (pattern + pattern for pattern in hole_patterns)
+        fixed_spins = tuple(_strip_spin(index)[1] for index in tensor.indices)
+        if target_rhf and (symbol == "r1ee" or any(spin in (spins[0], spins[1]) for spin in fixed_spins)):
+            yield from itertools.product(spins, repeat=rank)
         else:
-            for hole_pattern in hole_patterns:
-                for particle_pattern in particle_patterns:
-                    hole_counts = (hole_pattern.count(spins[0]), hole_pattern.count(spins[1]))
-                    particle_counts = (particle_pattern.count(spins[0]), particle_pattern.count(spins[1]))
-                    if all(
-                        particle_count <= hole_count
-                        for particle_count, hole_count in zip(particle_counts, hole_counts, strict=True)
-                    ) or all(
-                        hole_count <= particle_count
-                        for particle_count, hole_count in zip(particle_counts, hole_counts, strict=True)
-                    ):
-                        yield hole_pattern + particle_pattern
+            hole_patterns = tuple(itertools.product(spins, repeat=holes))
+            particle_patterns = tuple(itertools.product(spins, repeat=particles))
+            if holes == particles and not target_rhf:
+                yield from (pattern + pattern for pattern in hole_patterns)
+            else:
+                for hole_pattern in hole_patterns:
+                    for particle_pattern in particle_patterns:
+                        hole_counts = (hole_pattern.count(spins[0]), hole_pattern.count(spins[1]))
+                        particle_counts = (particle_pattern.count(spins[0]), particle_pattern.count(spins[1]))
+                        if all(
+                            particle_count <= hole_count
+                            for particle_count, hole_count in zip(particle_counts, hole_counts, strict=True)
+                        ) or all(
+                            hole_count <= particle_count
+                            for hole_count, particle_count in zip(hole_counts, particle_counts, strict=True)
+                        ):
+                            yield hole_pattern + particle_pattern
     else:
         raise NotImplementedError(f"spin integration not implemented for tensor {symbol!r}")
 
@@ -129,7 +133,11 @@ def _allowed_patterns(
     ]
     return [
         pattern
-        for pattern in _spin_patterns(tensor, target_rhf=target_rhf, transform_like=transform_like)
+        for pattern in _spin_patterns(
+            tensor,
+            target_rhf=target_rhf,
+            transform_like=transform_like,
+        )
         if all(old is None or old == new for old, new in zip(fixed, pattern, strict=True))
     ]
 
@@ -143,7 +151,11 @@ def _ghf_tensor_to_uhf(
     """Return the allowed UHF blocks for one GHF tensor."""
     return [
         _tensor_with_spins(tensor, pattern)
-        for pattern in _allowed_patterns(tensor, target_rhf=target_rhf, transform_like=transform_like)
+        for pattern in _allowed_patterns(
+            tensor,
+            target_rhf=target_rhf,
+            transform_like=transform_like,
+        )
     ]
 
 
@@ -179,7 +191,12 @@ def _ghf_term_to_uhf(
         raise NotImplementedError("spin integration supports only scalar and tensor factors")
 
     tensor_choices = [
-        _ghf_tensor_to_uhf(tensor, target_rhf=target_rhf, transform_like=transform_like) for tensor in tensor_factors
+        _ghf_tensor_to_uhf(
+            tensor,
+            target_rhf=target_rhf,
+            transform_like=transform_like,
+        )
+        for tensor in tensor_factors
     ]
     if not tensor_choices:
         return [term]
@@ -230,7 +247,8 @@ def _r2ea_tensor_to_rhf(node: Tensor, indices: list[str], spins: tuple[str | Non
 
 
 def _uhf_tensor_to_rhf(  # noqa: PLR0911, PLR0912
-    node: Node, transform_like: Mapping[str, str] | None = None
+    node: Node,
+    transform_like: Mapping[str, str] | None = None,
 ) -> Node:
     """Convert a UHF tensor to spatial-orbital form."""
     if not isinstance(node, Tensor):
@@ -263,24 +281,47 @@ def _uhf_tensor_to_rhf(  # noqa: PLR0911, PLR0912
         holes, particles = groups
         alpha = OrbitalType.ALPHA.subscript
         beta = OrbitalType.BETA.subscript
+        output_symbol = node.symbol
+        if symbol == "r1ee" and node.rank == 2:
+            spin_pattern = "".join("a" if spin == alpha else "b" for spin in spins)
+            prefix = "r1ee" if node.symbol.endswith("ee") else "r1"
+            output_symbol = f"{prefix}_{spin_pattern}"
+        if symbol == "r2ee" and node.rank == 4:
+            hole_spins = spins[:holes]
+            particle_spins = spins[holes:]
+            prefix = "r2ee" if node.symbol.endswith("ee") else "r2"
+            if len(set(spins)) == 1:
+                block = "aaaa" if spins[0] == alpha else "bbbb"
+                output_symbol = f"{prefix}_{block}"
+            elif len(set(hole_spins)) == 1 and len(set(particle_spins)) > 1:
+                output_symbol = f"{prefix}_aaab"
+            elif len(set(hole_spins)) > 1 and len(set(particle_spins)) == 1:
+                output_symbol = f"{prefix}_abbb"
+            else:
+                output_symbol = f"{prefix}_abab"
         if spins.count(beta) > spins.count(alpha):
             spins = tuple(beta if spin == alpha else alpha for spin in spins)
 
         spin_patterns = [spins]
         if node.rank > 2 and all(spin == alpha for spin in spins):
-            spin_patterns = []
-            hole_pattern = tuple(alpha if position % 2 == 0 else beta for position in range(holes))
-            for selected_hole in range(holes):
-                particle_pattern = tuple(beta if position == selected_hole else alpha for position in range(particles))
-                spin_patterns.append(hole_pattern + particle_pattern)
+            if symbol == "r2ee":
+                spin_patterns = [spins]
+            else:
+                spin_patterns = []
+                hole_pattern = tuple(alpha if position % 2 == 0 else beta for position in range(holes))
+                for selected_hole in range(holes):
+                    particle_pattern = tuple(
+                        beta if position == selected_hole else alpha for position in range(particles)
+                    )
+                    spin_patterns.append(hole_pattern + particle_pattern)
 
         terms: list[Node] = []
-        for spin_pattern in spin_patterns:
+        for pattern in spin_patterns:
             reordered_indices = list(indices)
             phase = 1
             for start, stop in ((0, holes), (holes, holes + particles)):
                 positions = list(range(start, stop))
-                permutation = sorted(positions, key=lambda position: spin_pattern[position] == beta)
+                permutation = sorted(positions, key=lambda position: pattern[position] == beta)
                 inversions = sum(
                     permutation[left] > permutation[right]
                     for left in range(len(permutation))
@@ -289,7 +330,7 @@ def _uhf_tensor_to_rhf(  # noqa: PLR0911, PLR0912
                 if inversions % 2:
                     phase = -phase
                 reordered_indices[start:stop] = [indices[position] for position in permutation]
-            tensor = Tensor(node.symbol, reordered_indices)
+            tensor = Tensor(output_symbol, reordered_indices)
             terms.append(tensor if phase > 0 else -tensor)
         return terms[0] if len(terms) == 1 else Add(terms)
 
@@ -322,7 +363,11 @@ def _ghf_to_uhf(
     return [
         transformed
         for term in _additive_terms(expanded_rhs)
-        for transformed in _ghf_term_to_uhf(term, target_rhf=target_rhf, transform_like=transform_like)
+        for transformed in _ghf_term_to_uhf(
+            term,
+            target_rhf=target_rhf,
+            transform_like=transform_like,
+        )
     ]
 
 
@@ -337,7 +382,14 @@ def _uhf_to_rhf(
     )
     transformed = simplify(
         flatten(
-            expand(expanded_antisymmetry.apply(lambda node: _uhf_tensor_to_rhf(node, transform_like=transform_like)))
+            expand(
+                expanded_antisymmetry.apply(
+                    lambda node: _uhf_tensor_to_rhf(
+                        node,
+                        transform_like=transform_like,
+                    )
+                )
+            )
         )
     )
     if expression.lhs.rank == 0 and metadata is not None:
@@ -427,8 +479,18 @@ def _ghf_expression_to_uhf(
 ) -> list[Expression]:
     """Convert a GHF equation to one UHF equation per external spin block."""
     grouped_terms: dict[tuple[str, ...], list[Node]] = {}
-    allowed_lhs_patterns = set(_allowed_patterns(expression.lhs, target_rhf=target_rhf, transform_like=transform_like))
-    for term in _ghf_to_uhf(expression, target_rhf=target_rhf, transform_like=transform_like):
+    allowed_lhs_patterns = set(
+        _allowed_patterns(
+            expression.lhs,
+            target_rhf=target_rhf,
+            transform_like=transform_like,
+        )
+    )
+    for term in _ghf_to_uhf(
+        expression,
+        target_rhf=target_rhf,
+        transform_like=transform_like,
+    ):
         external_spins = {_strip_spin(index)[0]: _strip_spin(index)[1] for index in term.external_indices}
         lhs_indices = []
         lhs_pattern = []
@@ -462,7 +524,9 @@ def _uhf_expression_to_rhf(
     combined = simplify(flatten(expand(Add(terms))))
     if project_lhs:
         lhs_node = _uhf_tensor_to_rhf(expression.lhs, transform_like)
-        lhs, combined = _normalize_projected_lhs(lhs_node, combined)
+        projected, combined = _normalize_projected_lhs(lhs_node, combined)
+        lhs_symbol = projected.symbol if expression.lhs.rank == 4 else expression.lhs.symbol
+        lhs = Tensor(lhs_symbol, projected.indices)
     else:
         lhs = Tensor(expression.lhs.symbol, [_strip_spin(index)[0] for index in expression.lhs.indices])
     return [Expression(lhs, combined)]
@@ -478,11 +542,20 @@ def _ghf_expression_to_rhf(
     """Convert a GHF equation to one spatial-orbital equation."""
     terms = []
     projected_lhs = None
-    for uhf_expression in _ghf_expression_to_uhf(expression, target_rhf=True, transform_like=transform_like):
+    for uhf_expression in _ghf_expression_to_uhf(
+        expression,
+        target_rhf=True,
+        transform_like=transform_like,
+    ):
         rhs = _uhf_to_rhf(uhf_expression, metadata, transform_like)
         if project_lhs:
-            lhs_node = _uhf_tensor_to_rhf(uhf_expression.lhs, transform_like)
-            lhs, rhs = _normalize_projected_lhs(lhs_node, rhs)
+            lhs_node = _uhf_tensor_to_rhf(
+                uhf_expression.lhs,
+                transform_like,
+            )
+            projected, rhs = _normalize_projected_lhs(lhs_node, rhs)
+            lhs_symbol = projected.symbol if expression.lhs.rank == 4 else expression.lhs.symbol
+            lhs = Tensor(lhs_symbol, projected.indices)
             if projected_lhs is not None and lhs != projected_lhs:
                 raise ValueError("spin projection produced incompatible spatial LHS tensors")
             projected_lhs = lhs

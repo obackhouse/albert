@@ -52,6 +52,7 @@ ignore = [
     "D107",  # missing-docstring-in-init
     "PLR2004",  # magic-value-comparison
     "PLR0913",  # too-many-arguments
+    "PLR0915",  # too-many-statements
 ]
 
 [tool.ruff.lint.per-file-ignores]
