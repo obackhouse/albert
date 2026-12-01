@@ -66,6 +66,7 @@ class CostModel:
     cost_factors: dict[str, int] = field(default_factory=dict)
     apply_cost_factors: bool = True
     cost_factor_aggregation: Literal["product", "maximum"] = "product"
+    minimum_lifting_benefit: float = 0.0
 
     def __post_init__(self) -> None:
         for name, weight in (
@@ -85,6 +86,13 @@ class CostModel:
                 raise ValueError("cost_factors values must be positive integers")
         if self.cost_factor_aggregation not in ("product", "maximum"):
             raise ValueError("cost_factor_aggregation must be 'product' or 'maximum'")
+        if not math.isfinite(self.minimum_lifting_benefit) or not 0.0 <= self.minimum_lifting_benefit <= 1.0:
+            raise ValueError("minimum_lifting_benefit must be finite and between 0 and 1")
+
+    @property
+    def expected_iterations(self) -> int:
+        """Return the largest configured cost factor as the iteration estimate."""
+        return max(self.cost_factors.values(), default=1)
 
 
 @dataclass(frozen=True)

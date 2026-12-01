@@ -17,6 +17,7 @@ struct CSEOptions {
     std::size_t max_path_samples = 19;
     std::size_t max_bicliques = 8;
     std::size_t exhaustive_limit = 4;
+    bool canonicalize_intermediates = true;
     bool custom_path_requests = false;
     PathRequests path_requests{{4}, {{18, 0, 0, true}, {0, 0, 0, true}}};
     ScalingLimits scaling_limits;

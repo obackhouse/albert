@@ -8,6 +8,7 @@ from albert import (
     Mul,
     PathRequest,
     PathRequests,
+    Scalar,
     ScalingLimits,
     Tensor,
     canonical_key,
@@ -313,3 +314,92 @@ def test_cse_cost_factors_are_opt_in_and_configurable(cse_options: dict) -> None
 
     assert len(product) == len(maximum)
     assert len(product) > 1
+
+
+def test_cse_shares_a_symmetric_intermediate_across_eom_blocks() -> None:
+    meta = Metadata(
+        indices={"O": ["i", "j"], "V": ["a", "b"]},
+        sizes={"O": 20, "V": 20},
+    )
+    first = Expression(
+        Tensor("Y", ["a", "b", "i", "j"]),
+        Add(
+            [
+                Mul([Tensor("A", ["i"]), Tensor("B", ["j"]), Tensor("C", ["a", "b"])]),
+                Mul([Tensor("A", ["j"]), Tensor("B", ["i"]), Tensor("C", ["a", "b"])]),
+            ]
+        ),
+    )
+    second = Expression(
+        Tensor("Z", ["a", "b", "i", "j"]),
+        Add(
+            [
+                Mul([Tensor("B", ["i"]), Tensor("A", ["j"]), Tensor("D", ["a", "b"])]),
+                Mul([Tensor("B", ["j"]), Tensor("A", ["i"]), Tensor("D", ["a", "b"])]),
+            ]
+        ),
+    )
+
+    result = common_subexpression_elimination(
+        [first, second],
+        meta,
+        cost_model=CostModel(multiply=1, add=0, read=0, write=0),
+        intermediate_format="__sym{}__",
+    )
+
+    definitions = {expression.lhs.symbol: expression for expression in result}
+    intermediates = set(definitions) - {"Y", "Z"}
+    assert len(intermediates) == 1
+    intermediate = definitions[intermediates.pop()]
+    assert intermediate.lhs.indices == ["i", "j"]
+    assert definitions["Y"].rhs.children[0].symbol == intermediate.lhs.symbol
+    assert definitions["Z"].rhs.children[0].symbol == intermediate.lhs.symbol
+    swapped = intermediate.rhs.map_indices({"i": "j", "j": "i"})
+    assert canonical_key(canonicalize(collect(intermediate.rhs), meta)) == canonical_key(
+        canonicalize(collect(swapped), meta)
+    )
+
+
+def test_cse_can_disable_intermediate_canonicalization() -> None:
+    result = common_subexpression_elimination(
+        [shared_sum("Y")],
+        metadata(),
+        cost_model=CostModel(multiply=1, add=0, read=0, write=0),
+        canonicalize_intermediates=False,
+    )
+
+    assert len(result) == 3
+    assert result[-1].lhs.symbol == "Y"
+
+
+def test_cse_coalesces_repeated_ee_residual_contributions() -> None:
+    meta = Metadata(
+        indices={"O": ["i", "j"], "V": ["a", "b"]},
+        sizes={"O": 2, "V": 2},
+    )
+    contractions = [
+        (("i", "a", "j", "b"), 0.25),
+        (("i", "a", "j", "b"), 0.25),
+        (("i", "b", "j", "a"), -0.25),
+        (("i", "b", "j", "a"), -0.25),
+        (("j", "a", "i", "b"), -0.25),
+        (("j", "a", "i", "b"), -0.25),
+        (("j", "b", "i", "a"), 0.25),
+        (("j", "b", "i", "a"), 0.25),
+    ]
+    expression = Expression(
+        Tensor("r2_aaaa", ["a", "b", "i", "j"]),
+        Add([Mul([Scalar(coefficient), Tensor("tmp233", indices)]) for indices, coefficient in contractions]),
+    )
+
+    result = common_subexpression_elimination([expression], meta)
+
+    assert len(result) == 1
+    assert result[0].rhs == Add(
+        [
+            Mul([Scalar(0.5), Tensor("tmp233", ["i", "a", "j", "b"])]),
+            Mul([Scalar(-0.5), Tensor("tmp233", ["i", "b", "j", "a"])]),
+            Mul([Scalar(-0.5), Tensor("tmp233", ["j", "a", "i", "b"])]),
+            Mul([Scalar(0.5), Tensor("tmp233", ["j", "b", "i", "a"])]),
+        ]
+    )

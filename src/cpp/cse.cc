@@ -9,6 +9,7 @@
 #include <cmath>
 #include <exception>
 #include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -850,6 +851,21 @@ void validate_expression_axes(const Tensor& lhs, const NodePtr& rhs) {
     }
 }
 
+std::optional<std::string> known_index_space(
+    const std::string& index, const CanonicalizationMetadata& canonicalization) {
+    std::optional<std::string> result;
+    for (const auto& [space, labels] : canonicalization.spaces) {
+        if (std::find(labels.begin(), labels.end(), index) == labels.end()) {
+            continue;
+        }
+        if (result && *result != space) {
+            return std::nullopt;
+        }
+        result = space;
+    }
+    return result;
+}
+
 std::vector<Expression> canonicalized_inputs(
     const std::vector<Expression>& expressions,
     const CanonicalizationMetadata& canonicalization, bool& changed) {
@@ -870,6 +886,172 @@ std::vector<Expression> canonicalized_inputs(
                   !rhs->structurally_equal(*expression.rhs());
         validate_expression_axes(*lhs, rhs);
         result.emplace_back(std::move(lhs), std::move(rhs));
+    }
+    return result;
+}
+
+CanonicalizationMetadata compatible_canonicalization(
+    const NodePtr& node, const CanonicalizationMetadata& canonicalization);
+
+void enumerate_space_preserving_permutations(
+    const std::vector<std::vector<std::size_t>>& groups,
+    std::size_t group_index, std::vector<int>& permutation,
+    std::vector<std::vector<int>>& result) {
+    if (group_index == groups.size()) {
+        result.push_back(permutation);
+        return;
+    }
+    auto targets = groups[group_index];
+    std::sort(targets.begin(), targets.end());
+    do {
+        for (std::size_t i = 0; i < groups[group_index].size(); ++i) {
+            permutation[groups[group_index][i]] = static_cast<int>(targets[i]);
+        }
+        enumerate_space_preserving_permutations(groups, group_index + 1,
+                                                permutation, result);
+    } while (std::next_permutation(targets.begin(), targets.end()));
+}
+
+bool same_permutation(const std::vector<int>& left,
+                      const std::vector<int>& right) {
+    return left == right;
+}
+
+bool inferred_symmetries_form_group(const std::vector<Permutation>& symmetries) {
+    for (const auto& left : symmetries) {
+        for (const auto& right : symmetries) {
+            std::vector<int> composed(left.permutation().size());
+            for (std::size_t i = 0; i < composed.size(); ++i) {
+                composed[i] = right.permutation().at(
+                    static_cast<std::size_t>(left.permutation()[i]));
+            }
+            const auto phase = left.phase() == right.phase()
+                ? PhaseFactor::Positive
+                : PhaseFactor::Negative;
+            const auto found = std::find_if(
+                symmetries.begin(), symmetries.end(), [&](const Permutation& candidate) {
+                    return same_permutation(candidate.permutation(), composed) &&
+                           candidate.phase() == phase;
+                });
+            if (found == symmetries.end()) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void infer_intermediate_symmetries(
+    const Expression& expression,
+    CanonicalizationMetadata& canonicalization) {
+    const auto& indices = expression.lhs()->indices();
+    if (indices.size() < 2) {
+        return;
+    }
+
+    std::unordered_map<std::string, std::vector<std::size_t>> positions_by_space;
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        const auto space = known_index_space(indices[i], canonicalization);
+        if (space) {
+            positions_by_space[*space].push_back(i);
+        } else {
+            positions_by_space["\x1f" + std::to_string(i)].push_back(i);
+        }
+    }
+    std::vector<std::vector<std::size_t>> groups;
+    std::size_t permutation_count = 1;
+    for (auto& [space, positions] : positions_by_space) {
+        (void)space;
+        for (std::size_t factor = 2; factor <= positions.size(); ++factor) {
+            if (permutation_count > 720 / factor) {
+                return;
+            }
+            permutation_count *= factor;
+        }
+        groups.push_back(std::move(positions));
+    }
+    if (permutation_count < 2 || permutation_count > 720) {
+        return;
+    }
+
+    std::vector<int> identity(indices.size());
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        identity[i] = static_cast<int>(i);
+    }
+    std::vector<std::vector<int>> permutations;
+    enumerate_space_preserving_permutations(groups, 0, identity, permutations);
+
+    const auto compatible = compatible_canonicalization(expression.rhs(), canonicalization);
+    auto reference = canonicalize(expression.rhs(), compatible);
+    reference = collect(reference);
+    if (is_zero_expression(reference)) {
+        return;
+    }
+    auto negative_reference = collect(std::make_shared<Mul>(Children{
+        std::make_shared<Scalar>(-1.0), reference}));
+    std::vector<Permutation> inferred;
+    inferred.reserve(permutations.size());
+    for (const auto& permutation : permutations) {
+        std::unordered_map<std::string, std::string> mapping;
+        for (std::size_t i = 0; i < indices.size(); ++i) {
+            mapping.emplace(indices[i], indices[static_cast<std::size_t>(permutation[i])]);
+        }
+        auto permuted = canonicalize(map_indices(expression.rhs(), mapping),
+                                     compatible);
+        permuted = collect(permuted);
+        if (permuted->structurally_equal(*reference)) {
+            inferred.emplace_back(permutation, PhaseFactor::Positive);
+        } else if (permuted->structurally_equal(*negative_reference)) {
+            inferred.emplace_back(permutation, PhaseFactor::Negative);
+        }
+    }
+    if (inferred.empty() || !inferred_symmetries_form_group(inferred)) {
+        return;
+    }
+    canonicalization.symmetries[expression.lhs()->symbol()] = std::move(inferred);
+}
+
+void discard_rank_inconsistent_symmetries(
+    const std::vector<Expression>& expressions,
+    const std::unordered_set<std::string>& intermediate_symbols,
+    CanonicalizationMetadata& canonicalization) {
+    std::unordered_map<std::string, std::size_t> ranks;
+    std::unordered_set<std::string> inconsistent;
+    const auto record = [&](const std::shared_ptr<Tensor>& tensor) {
+        const auto symbol = tensor->symbol();
+        if (intermediate_symbols.find(symbol) == intermediate_symbols.end()) {
+            return;
+        }
+        const auto [found, inserted] = ranks.emplace(symbol, tensor->rank());
+        if (!inserted && found->second != tensor->rank()) {
+            inconsistent.insert(symbol);
+        }
+    };
+    for (const auto& expression : expressions) {
+        record(expression.lhs());
+        for (const auto& tensor : tensors_in(expression.rhs())) {
+            record(tensor);
+        }
+    }
+    for (const auto& symbol : inconsistent) {
+        canonicalization.symmetries.erase(symbol);
+    }
+}
+
+CanonicalizationMetadata compatible_canonicalization(
+    const NodePtr& node, const CanonicalizationMetadata& canonicalization) {
+    auto result = canonicalization;
+    for (const auto& tensor : tensors_in(node)) {
+        const auto symmetry = result.symmetries.find(tensor->symbol());
+        if (symmetry == result.symmetries.end()) {
+            continue;
+        }
+        if (std::any_of(symmetry->second.begin(), symmetry->second.end(),
+                        [&](const Permutation& permutation) {
+                            return permutation.permutation().size() != tensor->rank();
+                        })) {
+            result.symmetries.erase(symmetry);
+        }
     }
     return result;
 }
@@ -922,7 +1104,8 @@ void deduplicate_intermediates(
             continue;
         }
 
-        auto canonical = canonicalize_with_mapping(rhs, canonicalization);
+        auto canonical = canonicalize_with_mapping(
+            rhs, compatible_canonicalization(rhs, canonicalization));
         auto lhs_indices = expression.lhs()->indices();
         for (auto& index : lhs_indices) {
             const auto found = canonical.external_index_mapping.find(index);
@@ -1002,7 +1185,8 @@ std::vector<Expression> reuse_additive_contributions(
             tensors_in(expression.rhs()).size() < 2) {
             continue;
         }
-        auto canonical = canonicalize_with_mapping(expression.rhs(), canonicalization);
+        auto canonical = canonicalize_with_mapping(
+            expression.rhs(), compatible_canonicalization(expression.rhs(), canonicalization));
         single_term_definitions[canonical.node->structural_hash()].push_back(
             {&expression, std::move(canonical)});
     }
@@ -1022,7 +1206,8 @@ std::vector<Expression> reuse_additive_contributions(
         summands.reserve(add->children().size());
         bool changed = false;
         for (const auto& summand : add->children()) {
-            auto canonical = canonicalize_with_mapping(summand, canonicalization);
+            auto canonical = canonicalize_with_mapping(
+                summand, compatible_canonicalization(summand, canonicalization));
             const auto found = single_term_definitions.find(canonical.node->structural_hash());
             const ReusableContribution* reusable = nullptr;
             if (found != single_term_definitions.end()) {
@@ -1181,7 +1366,7 @@ namespace {
 std::vector<Expression> common_subexpression_elimination_impl(
     std::vector<Expression> expressions, const IndexSpaces& spaces,
     const SpaceSizes& sizes, const CostFactors& cost_factors,
-    const CanonicalizationMetadata& canonicalization, const CSEOptions& options,
+    CanonicalizationMetadata& canonicalization, const CSEOptions& options,
     bool parenthesize_result) {
     CSEDepthGuard depth_guard;
     if (expressions.empty()) {
@@ -1229,7 +1414,9 @@ std::vector<Expression> common_subexpression_elimination_impl(
         double best_cost = baseline_cost;
         std::vector<Expression> best_expressions;
         std::vector<Expression> best_intermediates;
+        CanonicalizationMetadata best_canonicalization = canonicalization;
         for (const auto& candidate : candidates) {
+            auto candidate_canonicalization = canonicalization;
             const auto& graph = graphs.at(candidate.graph_index).graph;
             const auto covered = covered_terms(graph, candidate.biclique);
             if (covered.empty()) {
@@ -1291,7 +1478,7 @@ std::vector<Expression> common_subexpression_elimination_impl(
                 try {
                     recursively_optimized = common_subexpression_elimination_impl(
                         std::move(recursive_inputs), spaces, sizes, cost_factors,
-                        canonicalization, recursive_options, false);
+                        candidate_canonicalization, recursive_options, false);
                 } catch (const std::exception& error) {
                     std::throw_with_nested(std::runtime_error(
                         std::string("recursive CSE failed: ") + error.what()));
@@ -1356,8 +1543,19 @@ std::vector<Expression> common_subexpression_elimination_impl(
                 trial_all.push_back(std::move(right_expression));
             }
             trial_all = topological_sort(std::move(trial_all));
+            if (options.canonicalize_intermediates) {
+                for (const auto& expression : trial_all) {
+                    if (trial_intermediate_symbols.find(expression.lhs()->symbol()) !=
+                        trial_intermediate_symbols.end()) {
+                        infer_intermediate_symmetries(expression, candidate_canonicalization);
+                    }
+                }
+                discard_rank_inconsistent_symmetries(
+                    trial_all, trial_intermediate_symbols, candidate_canonicalization);
+            }
+            trial_all = topological_sort(std::move(trial_all));
             deduplicate_intermediates(trial_all, trial_intermediate_symbols,
-                                      canonicalization);
+                                      candidate_canonicalization);
             trial_all = topological_sort(std::move(trial_all));
             auto cost_trial = trial_all;
             for (auto& expression : cost_trial) {
@@ -1383,6 +1581,7 @@ std::vector<Expression> common_subexpression_elimination_impl(
                         best_expressions.push_back(expression);
                     }
                 }
+                best_canonicalization = std::move(candidate_canonicalization);
                 accepted = true;
             }
         }
@@ -1391,6 +1590,7 @@ std::vector<Expression> common_subexpression_elimination_impl(
         }
         expressions = std::move(best_expressions);
         intermediates = std::move(best_intermediates);
+        canonicalization = std::move(best_canonicalization);
         for (const auto& expression : intermediates) {
             reserved_symbols.insert(expression.lhs()->symbol());
         }
@@ -1450,6 +1650,12 @@ std::vector<Expression> common_subexpression_elimination_impl(
         total_cost(result, spaces, sizes, cost_factors, options.cost_model)) {
         result = topological_sort(std::move(reused));
     }
+    for (auto& expression : result) {
+        auto rhs = albert::apply(expression.rhs(), [](const NodePtr& node) {
+            return node->kind() == NodeKind::Add ? collect(node) : node;
+        });
+        expression = Expression(expression.lhs(), std::move(rhs));
+    }
     return result;
 }
 
@@ -1476,17 +1682,19 @@ std::vector<Expression> common_subexpression_elimination(
                 {small_request, PathRequest{0, 0, 0, true}}};
         }
     }
+    auto result_canonicalization = canonicalization;
     auto result = common_subexpression_elimination_impl(
         expressions, spaces, sizes, cost_factors,
-        canonicalization, resolved_options, true);
+        result_canonicalization, resolved_options, true);
     bool changed = false;
     auto normalized = canonicalized_inputs(expressions, canonicalization, changed);
     if (!changed) {
         return result;
     }
+    auto normalized_canonicalization = canonicalization;
     auto normalized_result = common_subexpression_elimination_impl(
         std::move(normalized), spaces, sizes, cost_factors,
-        canonicalization, resolved_options, true);
+        normalized_canonicalization, resolved_options, true);
     const auto result_cost = total_cost(result, spaces, sizes, cost_factors,
                                         resolved_options.cost_model);
     const auto normalized_cost = total_cost(normalized_result, spaces, sizes, cost_factors,

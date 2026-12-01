@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, overload
 
 from albert._core import (
@@ -158,6 +159,7 @@ def split_by_dependencies(
     dependency_symbols: Collection[str],
     *,
     metadata: Metadata,
+    cost_model: CostModel | None = None,
 ) -> tuple[list[Expression], list[Expression]]:
     """Split equations into independent and dependent parts by tensor dependencies.
 
@@ -167,14 +169,19 @@ def split_by_dependencies(
     whose LHS symbol is in ``dependency_symbols`` are iterative as well.
 
     Tensor definitions are matched by both symbol and spaces, so distinct arrays
-    represented by the same symbol remain independent. Both returned lists are in
-    dependency order.
+    represented by the same symbol remain independent. When a cost model is
+    supplied, independent expressions are lifted only when their estimated
+    per-expression savings meet ``cost_model.minimum_lifting_benefit``. The
+    iteration estimate is the maximum configured cost factor. Both returned
+    lists are in dependency order.
 
     Args:
         expressions: Equations to split.
         dependency_symbols: Tensor symbols that identify iterative dependencies,
         whose dependencies should mark equations as dependent.
         metadata: Metadata used to resolve tensor indices to spaces.
+        cost_model: Optional model used to estimate whether lifting independent
+            expressions saves enough work across the configured iterations.
 
     Returns:
         A pair ``(independent, dependent)`` of equations, each in dependency order.
@@ -203,13 +210,50 @@ def split_by_dependencies(
         return tensors
 
     ordered = topological_sort(expressions, metadata)
+
+    forced_dependent: set[tuple[str, tuple[str, ...]]] = set()
+    if cost_model is not None and cost_model.minimum_lifting_benefit > 0.0:
+        # Cost factors encode how many times each iterative output is evaluated.
+        # Strip them from the per-expression estimate because their maximum is
+        # applied explicitly as the iteration count below.
+        per_iteration_model = replace(cost_model, cost_factors={}, apply_cost_factors=False)
+        expression_costs = {
+            tensor_key(expression.lhs): estimate_cost(
+                expression.rhs,
+                metadata=metadata,
+                cost_model=per_iteration_model,
+            ).total
+            for expression in ordered
+        }
+        expected_iterations = cost_model.expected_iterations
+        total_iterative_cost = expected_iterations * sum(expression_costs.values())
+        if total_iterative_cost > 0.0:
+            initially_independent: set[tuple[str, tuple[str, ...]]] = set()
+            for expression in ordered:
+                rhs_tensors = tensor_nodes(expression.rhs)
+                is_dependent = expression.lhs.symbol in symbols or any(
+                    tensor.symbol in symbols or tensor_key(tensor) in initially_independent for tensor in rhs_tensors
+                )
+                if not is_dependent:
+                    initially_independent.add(tensor_key(expression.lhs))
+
+            for expression in reversed(ordered):
+                key = tensor_key(expression.lhs)
+                if key not in initially_independent:
+                    continue
+                benefit = (expected_iterations - 1) * expression_costs[key] / total_iterative_cost
+                if benefit < cost_model.minimum_lifting_benefit:
+                    forced_dependent.add(key)
+
     dependent_definitions: set[tuple[str, tuple[str, ...]]] = set()
     independent: list[Expression] = []
     dependent: list[Expression] = []
     for expression in ordered:
         rhs_tensors = tensor_nodes(expression.rhs)
-        is_dependent = expression.lhs.symbol in symbols or any(
-            tensor.symbol in symbols or tensor_key(tensor) in dependent_definitions for tensor in rhs_tensors
+        is_dependent = (
+            tensor_key(expression.lhs) in forced_dependent
+            or expression.lhs.symbol in symbols
+            or any(tensor.symbol in symbols or tensor_key(tensor) in dependent_definitions for tensor in rhs_tensors)
         )
         if is_dependent:
             dependent.append(expression)

@@ -168,6 +168,7 @@ def common_subexpression_elimination(
     max_bicliques: int = ...,
     exhaustive_limit: int = ...,
     path_requests: PathRequests | None = ...,
+    canonicalize_intermediates: bool = ...,
 ) -> list[Expression]: ...
 @overload
 def canonicalize[N: (Node, Expression)](

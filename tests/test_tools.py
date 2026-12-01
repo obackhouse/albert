@@ -1,6 +1,6 @@
 import pytest
 
-from albert import Add, Expression, Metadata, Mul, Permutation, PhaseFactor, Scalar, Tensor
+from albert import Add, CostModel, Expression, Metadata, Mul, Permutation, PhaseFactor, Scalar, Tensor
 from albert.tools import diagonal, get_intermediate_output_keys, operator_diagonal, split_by_dependencies, trace
 
 
@@ -57,6 +57,44 @@ def test_split_by_dependencies_classifies_dependency_symbol_definitions_as_depen
 
     assert _symbols(independent_part) == ["static"]
     assert _symbols(dependent_part) == ["t"]
+
+
+def test_split_by_dependencies_can_reject_low_benefit_lifts() -> None:
+    metadata = Metadata(indices={"o": ["i", "j"]}, sizes={"o": 2})
+    static = Expression(Tensor("static", ["i"]), Mul([Tensor("A", ["i", "j"]), Tensor("B", ["j"])]))
+    iterative = Expression(Tensor("result", ["i"]), Mul([Tensor("t", ["i", "j"]), Tensor("B", ["j"])]))
+
+    independent, dependent = split_by_dependencies(
+        [static, iterative],
+        {"t"},
+        metadata=metadata,
+        cost_model=CostModel(
+            cost_factors={"r1": 10, "r2": 20},
+            minimum_lifting_benefit=0.5,
+        ),
+    )
+
+    assert independent == []
+    assert _symbols(dependent) == ["static", "result"]
+
+
+def test_split_by_dependencies_keeps_lifts_that_meet_the_benefit_threshold() -> None:
+    metadata = Metadata(indices={"o": ["i", "j"]}, sizes={"o": 2})
+    static = Expression(Tensor("static", ["i"]), Mul([Tensor("A", ["i", "j"]), Tensor("B", ["j"])]))
+    iterative = Expression(Tensor("result", ["i"]), Mul([Tensor("t", ["i", "j"]), Tensor("C", ["j"])]))
+
+    independent, dependent = split_by_dependencies(
+        [static, iterative],
+        {"t"},
+        metadata=metadata,
+        cost_model=CostModel(
+            cost_factors={"r1": 100, "r2": 100},
+            minimum_lifting_benefit=0.01,
+        ),
+    )
+
+    assert _symbols(independent) == ["static"]
+    assert _symbols(dependent) == ["result"]
 
 
 def test_get_intermediate_output_keys_matches_symbol_and_spaces_in_producer_order() -> None:

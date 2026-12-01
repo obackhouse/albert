@@ -148,6 +148,17 @@ def test_cost_factors_can_use_maximum_for_overlapping_iterations() -> None:
     weighted = estimate_cost(expression, metadata, model)
 
     assert weighted.total == pytest.approx(1.3 * 4)
+    assert model.expected_iterations == 4
+
+
+def test_expected_iterations_defaults_to_one_without_cost_factors() -> None:
+    assert CostModel().expected_iterations == 1
+
+
+def test_cost_model_rejects_invalid_minimum_lifting_benefit() -> None:
+    for benefit in (-0.1, 1.1, math.inf, math.nan):
+        with pytest.raises(ValueError, match="minimum_lifting_benefit"):
+            CostModel(minimum_lifting_benefit=benefit)
 
 
 def test_cost_factors_are_keyed_by_tensor_symbol_across_spaces() -> None:
