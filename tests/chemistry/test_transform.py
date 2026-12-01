@@ -1,7 +1,7 @@
 import pytest
 
+from albert import Expression, Mul, Tensor
 from albert import Metadata as CoreMetadata
-from albert import Mul, Tensor
 from albert.chemistry import density_fit, expand_antisymmetrized_eris
 from albert.chemistry.factory import TensorFactory
 from albert.chemistry.metadata import Metadata
@@ -79,3 +79,14 @@ def test_density_fit_checks_ordinary_eri_rank() -> None:
 
     with pytest.raises(ValueError, match="must have rank 4"):
         density_fit(tensor, metadata=_metadata())
+
+
+def test_density_fit_expression_preserves_lhs_external_index_order() -> None:
+    lhs = Tensor("r2", ["a", "i", "b", "j"])
+    expression = Expression(lhs, TensorFactory("v")["i", "j", "a", "b"])
+
+    result = density_fit(expression, metadata=_metadata())
+
+    assert isinstance(result, Expression)
+    assert result.lhs == lhs
+    assert result.rhs == Mul([Tensor("v_df", ["P", "i", "a"]), Tensor("v_df", ["P", "j", "b"])])

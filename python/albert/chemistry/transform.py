@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, overload
 
-from albert._core import Add, Tensor, canonicalize
+from albert._core import Add, Expression, Tensor, canonicalize
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from albert._core import Node
-    from albert.chemistry.metadata import Metadata
+    from albert.metadata import Metadata
 
 
 def expand_antisymmetrized_eris(
@@ -38,22 +38,34 @@ def expand_antisymmetrized_eris(
     return Add([direct, -exchange])
 
 
-def density_fit(node: Node, *, metadata: Metadata) -> Node:
+@overload
+def density_fit(node: Node, *, metadata: Metadata) -> Node: ...
+
+
+@overload
+def density_fit(node: Expression, *, metadata: Metadata) -> Expression: ...
+
+
+def density_fit(node: Node | Expression, *, metadata: Metadata) -> Node | Expression:
     """Replace ordinary four-index ERIs with density-fitted three-index factors.
 
     Args:
-        node: The algebra node to transform.
+        node: An algebra node or an equation to transform.
         metadata: Index-space metadata used to canonicalize auxiliary indices.
 
     Returns:
-        The node with every ``v[i,j,k,l]`` replaced by ``v_df[x,i,k] v_df[x,j,l]``.
+        The transformed node or expression. For an expression, the LHS supplies the external index order during
+        canonicalization.
     """
+    rhs = node.rhs if isinstance(node, Expression) else node
     used_indices = {
         index
-        for tensor in node.search(lambda child: isinstance(child, Tensor))
+        for tensor in rhs.search(lambda child: isinstance(child, Tensor))
         if isinstance(tensor, Tensor)
         for index in tensor.indices
     }
+    if isinstance(node, Expression):
+        used_indices.update(node.lhs.indices)
     next_auxiliary = 0
     changed = False
 
@@ -73,5 +85,8 @@ def density_fit(node: Node, *, metadata: Metadata) -> Node:
         changed = True
         return Tensor("v_df", [auxiliary, i, k]) * Tensor("v_df", [auxiliary, j, l])
 
-    transformed = node.apply(replace_eri)
-    return canonicalize(transformed, metadata) if changed else node
+    transformed_rhs = rhs.apply(replace_eri)
+    if not changed:
+        return node
+    transformed = Expression(node.lhs, transformed_rhs) if isinstance(node, Expression) else transformed_rhs
+    return canonicalize(transformed, metadata)
