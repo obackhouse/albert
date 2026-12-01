@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 
 from albert import (
@@ -8,6 +9,7 @@ from albert import (
     Mul,
     PathRequest,
     PathRequests,
+    Permutation,
     Scalar,
     ScalingLimits,
     Tensor,
@@ -15,6 +17,7 @@ from albert import (
     canonicalize,
     collect,
     common_subexpression_elimination,
+    evaluate_expression,
     expand,
     substitute_expressions,
 )
@@ -370,6 +373,95 @@ def test_cse_can_disable_intermediate_canonicalization() -> None:
 
     assert len(result) == 3
     assert result[-1].lhs.symbol == "Y"
+
+
+def test_cse_preserves_equations_when_inferring_intermediate_symmetries() -> None:
+    meta = Metadata(
+        indices={"o": ["i", "j", "k", "l"], "v": ["a", "b", "c", "d"], "x": ["P"]},
+        sizes={"o": 2, "v": 2, "x": 3},
+        symmetries={
+            "l2": [
+                Permutation((0, 1, 2, 3), 1),
+                Permutation((1, 0, 3, 2), 1),
+            ],
+            "v_df": [Permutation((0, 1, 2), 1)],
+        },
+    )
+    r1 = Expression(
+        Tensor("r1", ["i", "a"]),
+        Add(
+            [
+                Mul(
+                    [
+                        Scalar(-0.5),
+                        Tensor("l2", ["c", "d", "i", "l"]),
+                        Tensor("t1", ["j", "c"]),
+                        Tensor("t1", ["k", "d"]),
+                        Tensor("t1", ["l", "b"]),
+                        Tensor("v_df", ["P", "j", "b"]),
+                        Tensor("v_df", ["P", "k", "a"]),
+                    ]
+                ),
+                Mul(
+                    [
+                        Tensor("l2", ["c", "d", "i", "l"]),
+                        Tensor("t1", ["j", "d"]),
+                        Tensor("t1", ["k", "c"]),
+                        Tensor("t1", ["l", "b"]),
+                        Tensor("v_df", ["P", "j", "b"]),
+                        Tensor("v_df", ["P", "k", "a"]),
+                    ]
+                ),
+            ]
+        ),
+    )
+    r2 = Expression(
+        Tensor("r2", ["i", "j", "a", "b"]),
+        Mul([Tensor("v_df", ["P", "i", "a"]), Tensor("v_df", ["P", "j", "b"])]),
+    )
+    expressions = [r1, r2]
+    cost_model = CostModel(
+        cost_factors={"l1": 20, "l2": 20},
+        cost_factor_aggregation="maximum",
+        apply_cost_factors=True,
+        minimum_lifting_benefit=0.01,
+    )
+    scaling_limits = ScalingLimits(
+        time={("o",): 4, ("v",): 4, ("o", "v", "x"): 6},
+        memory={("o", "v", "x"): 4},
+    )
+    result = common_subexpression_elimination(
+        expressions,
+        meta,
+        cost_model=cost_model,
+        scaling_limits=scaling_limits,
+    )
+
+    generator = np.random.default_rng(1)
+    doubles = generator.normal(size=(2, 2, 2, 2))
+    doubles = (doubles + doubles.transpose(1, 0, 3, 2)) / 2
+    arrays = {
+        ("l2", ("v", "v", "o", "o")): doubles,
+        ("t1", ("o", "v")): generator.normal(size=(2, 2)),
+        ("v_df", ("x", "o", "v")): generator.normal(size=(3, 2, 2)),
+    }
+    definitions = {expression.lhs.symbol: expression for expression in result}
+
+    def reachable(target: str) -> list[Expression]:
+        symbols = {target}
+        pending = [target]
+        while pending:
+            expression = definitions[pending.pop()]
+            for tensor in expression.rhs.search(lambda node: isinstance(node, Tensor)):
+                if tensor.symbol in definitions and tensor.symbol not in symbols:
+                    symbols.add(tensor.symbol)
+                    pending.append(tensor.symbol)
+        return [expression for expression in result if expression.lhs.symbol in symbols]
+
+    for expression in expressions:
+        actual = evaluate_expression(reachable(expression.lhs.symbol), arrays, meta)
+        expected = evaluate_expression([expression], arrays, meta)
+        np.testing.assert_allclose(actual, expected)
 
 
 def test_cse_coalesces_repeated_ee_residual_contributions() -> None:

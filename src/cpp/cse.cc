@@ -982,8 +982,16 @@ void infer_intermediate_symmetries(
     enumerate_space_preserving_permutations(groups, 0, identity, permutations);
 
     const auto compatible = compatible_canonicalization(expression.rhs(), canonicalization);
-    auto reference = canonicalize(expression.rhs(), compatible);
-    reference = collect(reference);
+    const auto canonicalize_with_fixed_external_order =
+        [&](const NodePtr& node) {
+            auto canonical = canonicalize_with_mapping(node, compatible);
+            std::unordered_map<std::string, std::string> inverse_mapping;
+            for (const auto& [source, target] : canonical.external_index_mapping) {
+                inverse_mapping.emplace(target, source);
+            }
+            return map_indices(canonical.node, inverse_mapping);
+        };
+    auto reference = collect(canonicalize_with_fixed_external_order(expression.rhs()));
     if (is_zero_expression(reference)) {
         return;
     }
@@ -996,9 +1004,8 @@ void infer_intermediate_symmetries(
         for (std::size_t i = 0; i < indices.size(); ++i) {
             mapping.emplace(indices[i], indices[static_cast<std::size_t>(permutation[i])]);
         }
-        auto permuted = canonicalize(map_indices(expression.rhs(), mapping),
-                                     compatible);
-        permuted = collect(permuted);
+        auto permuted = collect(canonicalize_with_fixed_external_order(
+            map_indices(expression.rhs(), mapping)));
         if (permuted->structurally_equal(*reference)) {
             inferred.emplace_back(permutation, PhaseFactor::Positive);
         } else if (permuted->structurally_equal(*negative_reference)) {
