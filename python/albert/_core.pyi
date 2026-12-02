@@ -169,6 +169,7 @@ def common_subexpression_elimination(
     exhaustive_limit: int = ...,
     path_requests: PathRequests | None = ...,
     canonicalize_intermediates: bool = ...,
+    reuse_permuted_contractions: bool = ...,
 ) -> list[Expression]: ...
 @overload
 def canonicalize[N: (Node, Expression)](

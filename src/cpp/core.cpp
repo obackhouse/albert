@@ -621,13 +621,15 @@ PYBIND11_MODULE(_core, module) {
            const py::object& scaling_limits, const py::object& cost_model,
            const std::string& intermediate_format, std::size_t max_path_samples,
            std::size_t max_bicliques, std::size_t exhaustive_limit,
-           const py::object& path_requests, bool canonicalize_intermediates) {
+           const py::object& path_requests, bool canonicalize_intermediates,
+           bool reuse_permuted_contractions) {
             albert::CSEOptions options;
             options.intermediate_format = intermediate_format;
             options.max_path_samples = max_path_samples;
             options.max_bicliques = max_bicliques;
             options.exhaustive_limit = exhaustive_limit;
             options.canonicalize_intermediates = canonicalize_intermediates;
+            options.reuse_permuted_contractions = reuse_permuted_contractions;
             if (!path_requests.is_none()) {
                 options.custom_path_requests = true;
                 options.path_requests = parse_path_requests(path_requests);
@@ -664,7 +666,8 @@ PYBIND11_MODULE(_core, module) {
         py::arg("exhaustive_limit") = 4,
         py::arg("path_requests") = py::none(),
         py::arg("canonicalize_intermediates") = true,
-        "Factor profitable common subexpressions across one or more expressions.");
+        py::arg("reuse_permuted_contractions") = true,
+        "Factor profitable common subexpressions, including contractions whose free axes are permuted.");
 
     albert::bind_evaluate_expression(module);
 

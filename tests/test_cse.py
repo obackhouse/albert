@@ -79,6 +79,56 @@ def shared_sum(symbol: str) -> Expression:
     return Expression(Tensor(symbol, ["i", "l"]), rhs)
 
 
+def test_cse_reuses_contraction_equivalent_up_to_free_axis_permutation() -> None:
+    metadata = Metadata(
+        indices={"O": ["i", "j", "k", "l", "p", "q"]},
+        sizes={"O": 4},
+    )
+    first = Mul(
+        [
+            Tensor("A", ["i", "p", "j", "q"]),
+            Tensor("B", ["k", "q", "l", "p"]),
+        ]
+    )
+    permuted = Mul(
+        [
+            Tensor("A", ["i", "p", "k", "q"]),
+            Tensor("B", ["j", "q", "l", "p"]),
+        ]
+    )
+    expression = Expression(
+        Tensor("Y", ["i", "j", "k", "l"]),
+        Add([first, permuted]),
+    )
+
+    optimized = common_subexpression_elimination([expression], metadata, intermediate_format="tmp{}")
+    disabled = common_subexpression_elimination(
+        [expression],
+        metadata,
+        intermediate_format="tmp{}",
+        reuse_permuted_contractions=False,
+    )
+
+    assert len(optimized) == 2
+    temporary, output = optimized
+    assert temporary.lhs.symbol.startswith("tmp")
+    references = output.rhs.search(lambda node: isinstance(node, Tensor))
+    assert len(references) == 2
+    assert all(reference.symbol == temporary.lhs.symbol for reference in references)
+    assert references[0].indices != references[1].indices
+    assert len(disabled) == 1
+
+    rng = np.random.default_rng(123)
+    arrays = {
+        ("A", ("O", "O", "O", "O")): rng.normal(size=(4, 4, 4, 4)),
+        ("B", ("O", "O", "O", "O")): rng.normal(size=(4, 4, 4, 4)),
+    }
+    expected = np.einsum("ipjq,kqlp->ijkl", arrays[("A", ("O",) * 4)], arrays[("B", ("O",) * 4)])
+    expected += np.einsum("ipkq,jqlp->ijkl", arrays[("A", ("O",) * 4)], arrays[("B", ("O",) * 4)])
+    actual = evaluate_expression(optimized, arrays, metadata)
+    np.testing.assert_allclose(actual, expected)
+
+
 @pytest.mark.parametrize("cse_options", CSE_OPTION_SETS)
 def test_cse_factors_a_shared_contraction_and_topologically_sorts(cse_options: dict) -> None:
     result = common_subexpression_elimination(
@@ -352,11 +402,11 @@ def test_cse_shares_a_symmetric_intermediate_across_eom_blocks() -> None:
 
     definitions = {expression.lhs.symbol: expression for expression in result}
     intermediates = set(definitions) - {"Y", "Z"}
-    assert len(intermediates) == 1
-    intermediate = definitions[intermediates.pop()]
+    assert intermediates
+    shared_symbol = definitions["Y"].rhs.children[0].symbol
+    assert shared_symbol == definitions["Z"].rhs.children[0].symbol
+    intermediate = definitions[shared_symbol]
     assert intermediate.lhs.indices == ["i", "j"]
-    assert definitions["Y"].rhs.children[0].symbol == intermediate.lhs.symbol
-    assert definitions["Z"].rhs.children[0].symbol == intermediate.lhs.symbol
     swapped = intermediate.rhs.map_indices({"i": "j", "j": "i"})
     assert canonical_key(canonicalize(collect(intermediate.rhs), meta)) == canonical_key(
         canonicalize(collect(swapped), meta)

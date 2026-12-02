@@ -1073,6 +1073,175 @@ double total_cost(const std::vector<Expression>& expressions,
     return total;
 }
 
+struct PermutedTermOccurrence {
+    std::size_t term_index = 0;
+    double coefficient = 1.0;
+    std::vector<std::string> reference_indices;
+};
+
+struct PermutedTermGroup {
+    NodePtr canonical_term;
+    std::vector<PermutedTermOccurrence> occurrences;
+};
+
+std::vector<Expression> reuse_permuted_contractions(
+    std::vector<Expression> expressions, const IndexSpaces& spaces,
+    const SpaceSizes& sizes, const CostFactors& cost_factors,
+    const CanonicalizationMetadata& canonicalization,
+    const CSEOptions& options) {
+    std::unordered_set<std::string> reserved_symbols;
+    for (const auto& expression : expressions) {
+        reserved_symbols.insert(expression.lhs()->symbol());
+        for (const auto& tensor : tensors_in(expression.rhs())) {
+            reserved_symbols.insert(tensor->symbol());
+        }
+    }
+
+    std::vector<Expression> generated;
+    for (auto& expression : expressions) {
+        auto expanded = expand(expression.rhs());
+        Children expanded_terms;
+        if (const auto* add = dynamic_cast<const Add*>(expanded.get())) {
+            expanded_terms = add->children();
+        } else {
+            expanded_terms.push_back(expanded);
+        }
+        auto current_terms = expanded_terms;
+
+        std::vector<PermutedTermGroup> groups;
+        std::unordered_map<std::uint64_t, std::vector<std::size_t>> group_index;
+        for (std::size_t term_index = 0; term_index < expanded_terms.size(); ++term_index) {
+            const auto& term = expanded_terms[term_index];
+            const auto* product = dynamic_cast<const Mul*>(term.get());
+            if (!product) {
+                continue;
+            }
+            Children factors;
+            double coefficient = 1.0;
+            bool tensor_product = true;
+            for (const auto& factor : product->children()) {
+                if (const auto* scalar = dynamic_cast<const Scalar*>(factor.get())) {
+                    coefficient *= scalar->value();
+                } else if (factor->kind() == NodeKind::Tensor) {
+                    factors.push_back(factor);
+                } else {
+                    tensor_product = false;
+                    break;
+                }
+            }
+            if (!tensor_product || factors.size() != 2 || coefficient == 0.0) {
+                continue;
+            }
+
+            const auto body = std::make_shared<Mul>(std::move(factors));
+            auto canonical = canonicalize_with_mapping(body, compatible_canonicalization(body, canonicalization));
+            const auto canonical_indices = canonical.node->external_indices();
+            const auto source_indices = body->external_indices();
+            if (canonical_indices.size() != source_indices.size()) {
+                continue;
+            }
+            std::unordered_map<std::string, std::string> inverse_mapping;
+            for (const auto& source : source_indices) {
+                const auto found = canonical.external_index_mapping.find(source);
+                const auto target = found == canonical.external_index_mapping.end()
+                    ? source
+                    : found->second;
+                if (!inverse_mapping.emplace(target, source).second) {
+                    tensor_product = false;
+                    break;
+                }
+            }
+            if (!tensor_product) {
+                continue;
+            }
+            std::vector<std::string> reference_indices;
+            reference_indices.reserve(canonical_indices.size());
+            for (const auto& index : canonical_indices) {
+                const auto found = inverse_mapping.find(index);
+                if (found == inverse_mapping.end()) {
+                    tensor_product = false;
+                    break;
+                }
+                reference_indices.push_back(found->second);
+            }
+            if (!tensor_product) {
+                continue;
+            }
+
+            auto& bucket = group_index[canonical.node->structural_hash()];
+            auto found = std::find_if(bucket.begin(), bucket.end(), [&](std::size_t index) {
+                return groups[index].canonical_term->structurally_equal(*canonical.node);
+            });
+            std::size_t index = 0;
+            if (found == bucket.end()) {
+                index = groups.size();
+                bucket.push_back(index);
+                groups.push_back({canonical.node, {}});
+            } else {
+                index = *found;
+            }
+            groups[index].occurrences.push_back(
+                {term_index, coefficient, std::move(reference_indices)});
+        }
+
+        for (const auto& group : groups) {
+            if (group.occurrences.size() < 2) {
+                continue;
+            }
+            const auto name = next_available_name(options.intermediate_format,
+                                                  reserved_symbols);
+            reserved_symbols.insert(name);
+            auto temporary = std::make_shared<Tensor>(
+                name, group.canonical_term->external_indices());
+
+            auto candidate_terms = current_terms;
+            for (const auto& occurrence : group.occurrences) {
+                NodePtr reference = std::make_shared<Tensor>(
+                    name, occurrence.reference_indices);
+                if (occurrence.coefficient != 1.0) {
+                    reference = std::make_shared<Mul>(Children{
+                        std::make_shared<Scalar>(occurrence.coefficient), reference});
+                }
+                candidate_terms[occurrence.term_index] = reference;
+            }
+            NodePtr candidate_rhs = candidate_terms.size() == 1
+                ? candidate_terms.front()
+                : std::make_shared<Add>(candidate_terms);
+            candidate_rhs = collect(candidate_rhs);
+            candidate_rhs = prune_zero_terms(candidate_rhs);
+            validate_expression_axes(*expression.lhs(), candidate_rhs);
+
+            // A cost factor applies equally to all occurrences of this same
+            // contraction, so it does not change the break-even decision.
+            auto local_model = options.cost_model;
+            local_model.apply_cost_factors = false;
+            const auto before = estimate_cost(expression.rhs(), spaces, sizes,
+                                              local_model, cost_factors).total;
+            const auto after = estimate_cost(group.canonical_term, spaces, sizes,
+                                             local_model, cost_factors).total +
+                estimate_cost(candidate_rhs, spaces, sizes, local_model,
+                              cost_factors).total;
+            const auto tolerance = 16.0 * std::numeric_limits<double>::epsilon() *
+                std::max({1.0, std::abs(before), std::abs(after)});
+            if (after + tolerance >= before) {
+                reserved_symbols.erase(name);
+                continue;
+            }
+
+            generated.emplace_back(temporary, group.canonical_term);
+            current_terms = std::move(candidate_terms);
+            expression = Expression(expression.lhs(), std::move(candidate_rhs));
+        }
+    }
+
+    if (generated.empty()) {
+        return expressions;
+    }
+    expressions.insert(expressions.end(), generated.begin(), generated.end());
+    expressions = topological_sort(std::move(expressions), spaces);
+    return expressions;
+}
+
 NodePtr rename_symbols(const NodePtr& node,
                        const std::unordered_map<std::string, std::string>& mapping) {
     const auto renamed = [&](const NodePtr& item) -> NodePtr {
@@ -1693,6 +1862,11 @@ std::vector<Expression> common_subexpression_elimination(
     auto result = common_subexpression_elimination_impl(
         expressions, spaces, sizes, cost_factors,
         result_canonicalization, resolved_options, true);
+    if (resolved_options.reuse_permuted_contractions) {
+        result = reuse_permuted_contractions(
+            std::move(result), spaces, sizes, cost_factors,
+            canonicalization, resolved_options);
+    }
     bool changed = false;
     auto normalized = canonicalized_inputs(expressions, canonicalization, changed);
     if (!changed) {
@@ -1702,6 +1876,11 @@ std::vector<Expression> common_subexpression_elimination(
     auto normalized_result = common_subexpression_elimination_impl(
         std::move(normalized), spaces, sizes, cost_factors,
         normalized_canonicalization, resolved_options, true);
+    if (resolved_options.reuse_permuted_contractions) {
+        normalized_result = reuse_permuted_contractions(
+            std::move(normalized_result), spaces, sizes, cost_factors,
+            canonicalization, resolved_options);
+    }
     const auto result_cost = total_cost(result, spaces, sizes, cost_factors,
                                         resolved_options.cost_model);
     const auto normalized_cost = total_cost(normalized_result, spaces, sizes, cost_factors,
