@@ -425,6 +425,73 @@ def test_cse_can_disable_intermediate_canonicalization() -> None:
     assert result[-1].lhs.symbol == "Y"
 
 
+def test_cse_symmetry_inference_preserves_dummy_indices_during_canonicalization() -> None:
+    metadata = Metadata(
+        indices={"o": ["i", "j", "k", "l", "p", "m"], "v": ["a", "b"], "x": ["P"]},
+        sizes={"o": 2, "v": 2, "x": 3},
+        symmetries={"v_df": [Permutation((0, 1, 2))]},
+    )
+    expression = Expression(
+        Tensor("out", ["i", "l", "j", "m"]),
+        Mul(
+            [
+                Add(
+                    [
+                        Mul([Tensor("X", ["l", "a", "j"]), Tensor("t1", ["i", "a"])]),
+                        Mul([Tensor("Y", ["P", "j"]), Tensor("Z", ["i", "P", "l"])]),
+                        Mul(
+                            [
+                                Scalar(-1),
+                                Tensor("r2ip", ["j", "i", "b"]),
+                                Tensor("t1", ["p", "a"]),
+                                Tensor("v_df", ["P", "l", "a"]),
+                                Tensor("v_df", ["P", "p", "b"]),
+                            ]
+                        ),
+                        Mul(
+                            [
+                                Scalar(2),
+                                Tensor("r2ip", ["j", "i", "b"]),
+                                Tensor("t1", ["p", "a"]),
+                                Tensor("v_df", ["P", "l", "b"]),
+                                Tensor("v_df", ["P", "p", "a"]),
+                            ]
+                        ),
+                    ]
+                ),
+                Tensor("W", ["m"]),
+            ]
+        ),
+    )
+    cost_model = CostModel(
+        cost_factors={f"r{rank}": 20 for rank in range(1, 6)},
+        cost_factor_aggregation="maximum",
+        apply_cost_factors=True,
+        minimum_lifting_benefit=0.01,
+    )
+    scaling_limits = ScalingLimits(
+        time={("o",): 4, ("v",): 4, ("o", "v", "x"): 6},
+        memory={("o", "v", "x"): 4},
+    )
+    optimized = common_subexpression_elimination(
+        [expression], metadata, cost_model=cost_model, scaling_limits=scaling_limits
+    )
+
+    rng = np.random.default_rng(17)
+    arrays = {
+        ("X", ("o", "v", "o")): rng.normal(size=(2, 2, 2)),
+        ("W", ("o",)): rng.normal(size=(2,)),
+        ("t1", ("o", "v")): rng.normal(size=(2, 2)),
+        ("Y", ("x", "o")): rng.normal(size=(3, 2)),
+        ("Z", ("o", "x", "o")): rng.normal(size=(2, 3, 2)),
+        ("r2ip", ("o", "o", "v")): rng.normal(size=(2, 2, 2)),
+        ("v_df", ("x", "o", "v")): rng.normal(size=(3, 2, 2)),
+    }
+    expected = evaluate_expression([expression], arrays, metadata)
+    actual = evaluate_expression(optimized, arrays, metadata)
+    np.testing.assert_allclose(actual, expected)
+
+
 def test_cse_preserves_equations_when_inferring_intermediate_symmetries() -> None:
     meta = Metadata(
         indices={"o": ["i", "j", "k", "l"], "v": ["a", "b", "c", "d"], "x": ["P"]},

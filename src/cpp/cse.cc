@@ -985,11 +985,63 @@ void infer_intermediate_symmetries(
     const auto canonicalize_with_fixed_external_order =
         [&](const NodePtr& node) {
             auto canonical = canonicalize_with_mapping(node, compatible);
+            const auto canonical_external = canonical.node->external_indices();
+            const std::unordered_set<std::string> external_indices(
+                canonical_external.begin(), canonical_external.end());
+
+            // Canonical dummy labels can overlap canonical free-index labels.
+            // Rename dummies first so restoring the external labels cannot
+            // change their Einstein multiplicities.
+            std::unordered_set<std::string> reserved_indices;
+            for (const auto& tensor : tensors_in(canonical.node)) {
+                reserved_indices.insert(tensor->indices().begin(), tensor->indices().end());
+            }
+            for (const auto& [source, target] : canonical.external_index_mapping) {
+                reserved_indices.insert(source);
+                reserved_indices.insert(target);
+            }
+            std::unordered_map<std::string, std::string> dummy_mapping;
+            std::size_t dummy_serial = 0;
+            for (const auto& tensor : tensors_in(canonical.node)) {
+                for (const auto& index : tensor->indices()) {
+                    if (external_indices.find(index) != external_indices.end() ||
+                        dummy_mapping.find(index) != dummy_mapping.end()) {
+                        continue;
+                    }
+                    auto replacement = "__cse_symmetry_dummy_" +
+                                      std::to_string(dummy_serial++);
+                    while (reserved_indices.find(replacement) != reserved_indices.end()) {
+                        replacement = "__cse_symmetry_dummy_" +
+                                      std::to_string(dummy_serial++);
+                    }
+                    reserved_indices.insert(replacement);
+                    dummy_mapping.emplace(index, std::move(replacement));
+                }
+            }
+            auto renamed = albert::apply(
+                canonical.node, [&](const NodePtr& item) -> NodePtr {
+                    const auto* tensor = dynamic_cast<const Tensor*>(item.get());
+                    if (!tensor) {
+                        return item;
+                    }
+                    auto indices = tensor->indices();
+                    bool changed = false;
+                    for (auto& index : indices) {
+                        const auto found = dummy_mapping.find(index);
+                        if (found != dummy_mapping.end()) {
+                            index = found->second;
+                            changed = true;
+                        }
+                    }
+                    return changed
+                        ? std::make_shared<Tensor>(tensor->symbol(), std::move(indices))
+                        : item;
+                });
             std::unordered_map<std::string, std::string> inverse_mapping;
             for (const auto& [source, target] : canonical.external_index_mapping) {
                 inverse_mapping.emplace(target, source);
             }
-            return map_indices(canonical.node, inverse_mapping);
+            return map_indices(renamed, inverse_mapping);
         };
     auto reference = collect(canonicalize_with_fixed_external_order(expression.rhs()));
     if (is_zero_expression(reference)) {
